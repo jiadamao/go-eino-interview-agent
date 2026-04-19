@@ -5,14 +5,14 @@ port: 8888
 # 数据库配置
 database:
   driver: "mysql"
-  dsn: "root:root@tcp(mysql:3306)/interview_agent?charset=utf8mb4&parseTime=True&loc=Local"
+  dsn: "root:root@tcp(127.0.0.1:3306)/interview_agent?charset=utf8mb4&parseTime=True&loc=Local"
   max_open_conns: 100
   max_idle_conns: 10
   conn_max_lifetime: "1h"
 
 # Redis配置
 redis:
-  addr: "redis:6379"
+  addr: "127.0.0.1:6379"
   password: "root"
   db: 0
   dial_timeout: "5s"
@@ -25,16 +25,16 @@ redis:
 hertz:
   log_level: "info"
   log_path: "./logs"
-  read_timeout: "10s"
-  write_timeout: "10s"
+  read_timeout: "5m"
+  write_timeout: "5m"
   idle_timeout: "60s"
 
 # 面试系统配置
 interview:
   max_duration: "30m"
   question_timeout: "10m"
-  max_questions: 10
-  min_questions: 5
+  max_questions: 5
+  min_questions: 3
 
 # 安全性配置
 security:

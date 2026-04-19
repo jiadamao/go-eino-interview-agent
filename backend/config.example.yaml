@@ -33,7 +33,7 @@ hertz:
 interview:
   max_duration: "30m"
   question_timeout: "10m"
-  max_questions: 10
+  max_questions: 3
   min_questions: 5
 
 # 安全性配置

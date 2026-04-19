@@ -72,34 +72,42 @@ func (s *InterviewAgentService) GetInterviewAgent(agentType InterviewAgentType, 
 	}
 }
 
-// RunInterviewWithCallback 运行面试并返回最终结果。
-// callback 仅用于消费过程消息，最终消息通过返回值返回。
-// 参数:
-//   - ctx: 上下文
-//   - agentType: 智能体类型
-//   - needResumeTool: 是否需要简历工具
-//   - prompt: 提示词/问题
-//   - callback: 回调函数，每次接收到“过程消息”时调用，不会收到最终消息
-//
-// 返回:
-//   - string: 最终消息内容
-//   - error: 错误信息
-func (s *InterviewAgentService) RunInterviewWithCallback(ctx context.Context, agentType InterviewAgentType, needResumeTool bool, prompt string, callback func(message string) error) (string, error) {
+// RunInterview 运行面试智能体并返回最终结果。
+func (s *InterviewAgentService) RunInterview(ctx context.Context, agentType InterviewAgentType, needResumeTool bool, prompt string) (string, error) {
 	// 获取对应的智能体
 	agent, err := s.GetInterviewAgent(agentType, needResumeTool)
 	if err != nil {
-		log.Printf("[RunInterviewWithCallback] 获取智能体失败: %v", err)
+		log.Printf("[RunInterview] 获取智能体失败: %v", err)
 		return "", err
 	}
 
 	// 运行智能体
-	finalMessage, err := runAgentWithIterator(ctx, agent, prompt, callback)
+	lastMessage, err := runAgentWithIterator(ctx, agent, prompt, nil)
 	if err != nil {
-		log.Printf("[RunInterviewWithCallback] 智能体执行出错: %v", err)
+		log.Printf("[RunInterview] 智能体执行出错: %v", err)
 		return "", err
 	}
 
-	return finalMessage, nil
+	return lastMessage, nil
+}
+
+// RunInterviewWithCallback 运行面试并通过回调返回过程消息。
+func (s *InterviewAgentService) RunInterviewWithCallback(ctx context.Context, agentType InterviewAgentType, needResumeTool bool, prompt string, callback func(message string) error) error {
+	// 获取对应的智能体
+	agent, err := s.GetInterviewAgent(agentType, needResumeTool)
+	if err != nil {
+		log.Printf("[RunInterviewWithCallback] 获取智能体失败: %v", err)
+		return err
+	}
+
+	// 运行智能体
+	_, err = runAgentWithIterator(ctx, agent, prompt, callback)
+	if err != nil {
+		log.Printf("[RunInterviewWithCallback] 智能体执行出错: %v", err)
+		return err
+	}
+
+	return nil
 }
 
 // runAgentWithIterator 运行智能体的通用方法
@@ -107,10 +115,10 @@ func (s *InterviewAgentService) RunInterviewWithCallback(ctx context.Context, ag
 //   - ctx: 上下文
 //   - agent: 智能体
 //   - prompt: 提示词/问题
-//   - callback: 可选的回调函数，为 nil 时只收集最后一条消息；非 nil 时仅消费过程消息
+//   - callback: 可选的回调函数，为 nil 时只收集最后一条消息
 //
 // 返回:
-//   - string: 最后一条非空消息
+//   - string: 最后一条消息（仅当 callback 为 nil 时有效）
 //   - error: 错误信息
 func runAgentWithIterator(ctx context.Context, agent adk.Agent, prompt string, callback func(string) error) (string, error) {
 	// 创建 Runner
@@ -127,7 +135,6 @@ func runAgentWithIterator(ctx context.Context, agent adk.Agent, prompt string, c
 	iter := runner.Run(ctx, messages)
 
 	var lastMessage string
-	var hasLastMessage bool
 	for {
 		event, ok := iter.Next()
 		if !ok {
@@ -142,14 +149,13 @@ func runAgentWithIterator(ctx context.Context, agent adk.Agent, prompt string, c
 		if event.Output != nil && event.Output.MessageOutput != nil {
 			message := event.Output.MessageOutput.Message.Content
 			if message != "" {
-				// 只有在拿到下一条消息时，上一条消息才可以被确认是“过程消息”。
-				if hasLastMessage && callback != nil {
-					if err := callback(lastMessage); err != nil {
+				lastMessage = message
+				// 如果有回调函数，调用它
+				if callback != nil {
+					if err := callback(message); err != nil {
 						return "", err
 					}
 				}
-				lastMessage = message
-				hasLastMessage = true
 			}
 		}
 	}

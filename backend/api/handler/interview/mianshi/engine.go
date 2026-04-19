@@ -20,6 +20,12 @@ type InterviewDialogueData struct {
 	Answer   string
 }
 
+// HistoryItem 面试历史上下文中的问答对。
+type HistoryItem struct {
+	Question string
+	Answer   string
+}
+
 // InterviewEngine 面试引擎 - 处理核心面试逻辑
 type InterviewEngine struct {
 	sessionManager *SessionManager
@@ -42,7 +48,7 @@ func NewInterviewEngine(sessionManager *SessionManager, interviewSvc interviewse
 func (e *InterviewEngine) RunInterviewLoop(ctx context.Context, session *InterviewSession) {
 	const answerTimeout = 30 * time.Minute
 	const heartbeatInterval = 15 * time.Second
-	const maxQuestions = 20      // 最多生成30道问题
+	const maxQuestions = 3       // 最多生成3道问题
 	const historyContextSize = 5 // 保留前5道题作为历史上下文
 
 	// 创建智能体服务
@@ -54,153 +60,37 @@ func (e *InterviewEngine) RunInterviewLoop(ctx context.Context, session *Intervi
 	// 用于存储所有问题和回答
 	var allDialogues []*InterviewDialogueData
 
-	// 用于存储最近的历史记录（前5道题）
-	type HistoryItem struct {
-		Question string
-		Answer   string
-	}
 	var recentHistory []HistoryItem
 
-	// 循环生成30道问题
+	// 循环生成面试问题
 	for questionIndex := 1; questionIndex <= maxQuestions; questionIndex++ {
-		select {
-		case <-ctx.Done():
-			log.Printf("[Interview Engine] Context cancelled, sessionID: %s, questions generated: %d", session.SessionID, questionIndex-1)
+		if e.isInterviewCancelled(ctx, session, questionIndex) {
 			return
-		default:
 		}
 
-		// 构建提示词
-		var prompt string
-		if questionIndex == 1 {
-			// 第一道问题：只需要简历ID和难度
-			prompt = fmt.Sprintf(`请根据简历ID和难度等级生成一道面试问题。
-
-简历ID: %d
-难度等级: %s
-
-要求：
-1. 生成一道技术面试问题
-2. 返回JSON格式
-
-返回格式：
-{
-  "question_text": "问题内容"
-}`, session.ResumeId, session.Difficulty)
-		} else {
-			// 后续问题：包含最近5道题的历史上下文
-			historyText := ""
-			for i, h := range recentHistory {
-				historyText += fmt.Sprintf("问题%d：%s\n回答%d：%s\n\n", i+1, h.Question, i+1, h.Answer)
-			}
-
-			prompt = fmt.Sprintf(`根据简历ID、难度等级和最近的问答历史，生成下一道面试问题。
-
-简历ID: %d
-难度等级: %s
-
-最近的问答历史（前%d道题）：
-%s
-
-要求：
-1. 根据用户的回答情况，生成更有针对性的下一道问题
-2. 避免重复之前问过的问题
-3. 逐步深化问题难度
-4. 返回JSON格式
-
-返回格式：
-{
-  "question_text": "问题内容"
-}`, session.ResumeId, session.Difficulty, len(recentHistory), historyText)
-		}
-
-			// 调用智能体生成一道问题。
-			// 最终结果统一用返回值解析，callback 仅用于过程消息，因此这里不需要 callback。
-			finalMessage, err := agentSvc.RunInterviewWithCallback(ctx, agentType, session.HasResume, prompt, nil)
-
-			if err != nil {
-				log.Printf("[Interview Engine] Failed to generate question %d: %v, sessionID: %s", questionIndex, err, session.SessionID)
-				SendErrorEvent(e.writer, fmt.Sprintf("Failed to generate question %d: %s", questionIndex, err.Error()))
-				break
-			}
-
-			var questionResult map[string]interface{}
-			if err := json.Unmarshal([]byte(finalMessage), &questionResult); err != nil {
-				log.Printf("[Interview Engine] Failed to parse final question JSON for question %d: %v, sessionID: %s", questionIndex, err, session.SessionID)
-				SendErrorEvent(e.writer, fmt.Sprintf("Failed to parse question %d", questionIndex))
-				break
-			}
-
-			if len(questionResult) == 0 {
-				log.Printf("[Interview Engine] Agent returned empty result for question %d, sessionID: %s", questionIndex, session.SessionID)
-				SendErrorEvent(e.writer, fmt.Sprintf("Agent returned empty result for question %d", questionIndex))
+		prompt := buildQuestionPrompt(questionIndex, session, recentHistory)
+		questionText, ok := e.generateQuestion(ctx, agentSvc, agentType, session, questionIndex, prompt)
+		if !ok {
 			break
 		}
 
-		// 提取问题文本
-		questionText, ok := questionResult["question_text"].(string)
-		if !ok || questionText == "" {
-			log.Printf("[Interview Engine] Failed to extract question text for question %d, sessionID: %s", questionIndex, session.SessionID)
-			SendErrorEvent(e.writer, fmt.Sprintf("Failed to extract question %d", questionIndex))
-			break
-		}
-
-		// 发送问题事件
-		err = SendSSEEvent(e.writer, map[string]interface{}{
-			"type":  "question",
-			"index": questionIndex,
-			"total": maxQuestions,
-			"data": map[string]interface{}{
-				"question_text": questionText,
-			},
-		})
-		if err != nil {
+		if err := e.sendQuestion(questionIndex, maxQuestions, session.SessionID, questionText); err != nil {
 			log.Printf("[Interview Engine] Failed to send question event: %v", err)
 			return
 		}
 
-		// 发送就绪事件
-		SendReadyEventWithSession(e.writer, questionIndex, session.SessionID)
-		e.sessionManager.ClearAnswer(session.SessionID)
-
-		// 等待用户回答
-		log.Printf("[Interview Engine] Waiting for answer, sessionID: %s, question: %d/%d", session.SessionID, questionIndex, maxQuestions)
-		answer, received := WaitForAnswerWithHeartbeat(ctx, e.sessionManager, session.SessionID, answerTimeout, heartbeatInterval, e.writer)
+		answer, received := e.waitForAnswer(ctx, session, questionIndex, maxQuestions, answerTimeout, heartbeatInterval)
 		if !received {
-			log.Printf("[Interview Engine] Answer timeout, sessionID: %s, question: %d", session.SessionID, questionIndex)
-			SendErrorEvent(e.writer, fmt.Sprintf("Question %d timeout", questionIndex))
 			break
 		}
 
-		// 保存当前问题和回答
-		dialogue := &InterviewDialogueData{
+		allDialogues = append(allDialogues, &InterviewDialogueData{
 			Question: questionText,
 			Answer:   answer,
-		}
-		allDialogues = append(allDialogues, dialogue)
-
-		// 更新会话中的问题计数
+		})
 		session.QuestionCount = int32(questionIndex)
-
-		// 更新最近的历史记录（保留最近5道题）
-		recentHistory = append(recentHistory, HistoryItem{
-			Question: questionText,
-			Answer:   answer,
-		})
-		if len(recentHistory) > historyContextSize {
-			recentHistory = recentHistory[len(recentHistory)-historyContextSize:]
-		}
-
-		// 发送进度事件
-		err = SendSSEEvent(e.writer, map[string]interface{}{
-			"type":     "answer_received",
-			"index":    questionIndex,
-			"total":    maxQuestions,
-			"progress": float64(questionIndex) / float64(maxQuestions) * 100,
-		})
-		if err != nil {
-			log.Printf("[Interview Engine] Failed to send answer_received event: %v", err)
-		}
+		recentHistory = appendHistory(recentHistory, questionText, answer, historyContextSize)
+		e.sendAnswerProgress(questionIndex, maxQuestions)
 
 		log.Printf("[Interview Engine] Question %d answered, sessionID: %s", questionIndex, session.SessionID)
 	}
@@ -229,7 +119,7 @@ func (e *InterviewEngine) RunInterviewLoop(ctx context.Context, session *Intervi
 	}
 }
 
-// saveAllDialogues 保存所有30道问题到数据库
+// saveAllDialogues 保存所有问题到数据库
 // 新逻辑：直接保存所有问题，不再区分主问题和追问
 func (e *InterviewEngine) saveAllDialogues(ctx context.Context, session *InterviewSession, questions []*InterviewDialogueData) error {
 	log.Printf("[Interview Engine] Saving %d questions to database, sessionID: %s", len(questions), session.SessionID)
@@ -255,6 +145,171 @@ func (e *InterviewEngine) saveAllDialogues(ctx context.Context, session *Intervi
 
 	log.Printf("[Interview Engine] Successfully saved all %d questions to database, sessionID: %s", len(questions), session.SessionID)
 	return nil
+}
+
+// isInterviewCancelled 检查外层面试循环是否应提前结束。
+func (e *InterviewEngine) isInterviewCancelled(ctx context.Context, session *InterviewSession, questionIndex int) bool {
+	select {
+	case <-ctx.Done():
+		log.Printf("[Interview Engine] Context cancelled, sessionID: %s, questions generated: %d", session.SessionID, questionIndex-1)
+		return true
+	default:
+		return false
+	}
+}
+
+// buildQuestionPrompt 根据当前会话状态和最近问答历史构造下一题的提示词。
+func buildQuestionPrompt(questionIndex int, session *InterviewSession, recentHistory []HistoryItem) string {
+	if questionIndex == 1 {
+		return fmt.Sprintf(`请根据简历ID和难度等级生成一道面试问题。
+
+简历ID: %d
+难度等级: %s
+
+要求：
+1. 生成一道技术面试问题
+2. 返回JSON格式
+
+返回格式：
+{
+  "question_text": "问题内容"
+}`, session.ResumeId, session.Difficulty)
+	}
+
+	historyText := ""
+	for i, h := range recentHistory {
+		historyText += fmt.Sprintf("问题%d：%s\n回答%d：%s\n\n", i+1, h.Question, i+1, h.Answer)
+	}
+
+	return fmt.Sprintf(`根据简历ID、难度等级和最近的问答历史，生成下一道面试问题。
+
+简历ID: %d
+难度等级: %s
+
+最近的问答历史（前%d道题）：
+%s
+
+要求：
+1. 根据用户的回答情况，生成更有针对性的下一道问题
+2. 避免重复之前问过的问题
+3. 逐步深化问题难度
+4. 返回JSON格式
+
+返回格式：
+{
+  "question_text": "问题内容"
+}`, session.ResumeId, session.Difficulty, len(recentHistory), historyText)
+}
+
+// generateQuestion 执行一次面试智能体调用，并将最终 JSON 结果解析为问题文本。
+func (e *InterviewEngine) generateQuestion(
+	ctx context.Context,
+	agentSvc *interview.InterviewAgentService,
+	agentType interview.InterviewAgentType,
+	session *InterviewSession,
+	questionIndex int,
+	prompt string,
+) (string, bool) {
+	finalMessage, err := agentSvc.RunInterview(ctx, agentType, session.HasResume, prompt)
+	if err != nil {
+		e.handleQuestionError(session, questionIndex, "Failed to generate question %d", err, true)
+		return "", false
+	}
+
+	var questionResult map[string]interface{}
+	if err := json.Unmarshal([]byte(finalMessage), &questionResult); err != nil {
+		e.handleQuestionError(session, questionIndex, "Failed to parse question %d", err, false)
+		return "", false
+	}
+
+	if len(questionResult) == 0 {
+		e.handleQuestionError(session, questionIndex, "Agent returned empty result for question %d", nil, false)
+		return "", false
+	}
+
+	questionText, ok := questionResult["question_text"].(string)
+	if !ok || questionText == "" {
+		e.handleQuestionError(session, questionIndex, "Failed to extract question %d", nil, false)
+		return "", false
+	}
+
+	return questionText, true
+}
+
+// handleQuestionError 统一处理出题阶段的日志记录和 SSE 错误反馈。
+func (e *InterviewEngine) handleQuestionError(session *InterviewSession, questionIndex int, userMessage string, err error, includeErrorDetail bool) {
+	formattedMessage := fmt.Sprintf(userMessage, questionIndex)
+	if err != nil {
+		log.Printf("[Interview Engine] %s: %v, sessionID: %s", formattedMessage, err, session.SessionID)
+		if includeErrorDetail {
+			SendErrorEvent(e.writer, formattedMessage+": "+err.Error())
+			return
+		}
+	} else {
+		log.Printf("[Interview Engine] %s, sessionID: %s", formattedMessage, session.SessionID)
+	}
+
+	SendErrorEvent(e.writer, formattedMessage)
+}
+
+// sendQuestion 下发当前问题，并将会话重置为等待回答的状态。
+func (e *InterviewEngine) sendQuestion(questionIndex, maxQuestions int, sessionID, questionText string) error {
+	if err := SendSSEEvent(e.writer, map[string]interface{}{
+		"type":  "question",
+		"index": questionIndex,
+		"total": maxQuestions,
+		"data": map[string]interface{}{
+			"question_text": questionText,
+		},
+	}); err != nil {
+		return err
+	}
+
+	SendReadyEventWithSession(e.writer, questionIndex, sessionID)
+	e.sessionManager.ClearAnswer(sessionID)
+	return nil
+}
+
+// waitForAnswer 阻塞等待用户回答，直到收到答案或当前问题超时。
+func (e *InterviewEngine) waitForAnswer(
+	ctx context.Context,
+	session *InterviewSession,
+	questionIndex, maxQuestions int,
+	answerTimeout, heartbeatInterval time.Duration,
+) (string, bool) {
+	log.Printf("[Interview Engine] Waiting for answer, sessionID: %s, question: %d/%d", session.SessionID, questionIndex, maxQuestions)
+	answer, received := WaitForAnswerWithHeartbeat(ctx, e.sessionManager, session.SessionID, answerTimeout, heartbeatInterval, e.writer)
+	if !received {
+		log.Printf("[Interview Engine] Answer timeout, sessionID: %s, question: %d", session.SessionID, questionIndex)
+		SendErrorEvent(e.writer, fmt.Sprintf("Question %d timeout", questionIndex))
+		return "", false
+	}
+
+	return answer, true
+}
+
+// appendHistory 维护用于下一轮提示词的最近问答历史窗口。
+func appendHistory(recentHistory []HistoryItem, questionText, answer string, historyContextSize int) []HistoryItem {
+	recentHistory = append(recentHistory, HistoryItem{
+		Question: questionText,
+		Answer:   answer,
+	})
+	if len(recentHistory) > historyContextSize {
+		recentHistory = recentHistory[len(recentHistory)-historyContextSize:]
+	}
+	return recentHistory
+}
+
+// sendAnswerProgress 通知前端当前轮次已完成，用于更新面试进度。
+func (e *InterviewEngine) sendAnswerProgress(questionIndex, maxQuestions int) {
+	if err := SendSSEEvent(e.writer, map[string]interface{}{
+		"type":     "answer_received",
+		"index":    questionIndex,
+		"total":    maxQuestions,
+		"progress": float64(questionIndex) / float64(maxQuestions) * 100,
+	}); err != nil {
+		log.Printf("[Interview Engine] Failed to send answer_received event: %v", err)
+	}
 }
 
 // selectAgentType 根据面试类型和领域选择智能体类型
